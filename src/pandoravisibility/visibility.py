@@ -167,26 +167,30 @@ class Visibility:
     NIRDA_ROI_Y = 256  # NIRDA ROI rows (along the dispersion)
 
     # Roll search (see roll.py). Relative weights of the scored criteria in the
-    # composite score: power 20% above the star trackers, the trackers 20%
-    # above the trace, the trace 40% above the radiator. The trackers are
-    # pass/fail, so their weight is 0.
+    # composite score, the last tiebreak: power 20% above the star trackers,
+    # the trackers 20% above the trace, the trace 40% above the radiator. The
+    # trackers score above 0 only with more clear than required.
     ROLL_WEIGHTS = {
         "power": 1.2 * 1.2 * 1.4,
-        "star_tracker": 0.0,
+        "star_tracker": 1.2 * 1.4,
         "trace": 1.4,
         "radiator": 1.0,
     }
     # What failing each criterion does: "drop" makes the failing timesteps not
-    # visible; "warn" and "ignore" only lower the score.
+    # visible; "warn" makes it a goal the roll is chosen to meet as fully as
+    # it can; "ignore" leaves it out of the choice.
     ROLL_REACTIONS = {
         "power": "drop",
         "star_tracker": "drop",
         "trace": "drop",
         "radiator": "drop",
     }
-    # Rolls within this fraction of the longest visible duration compete on
-    # their composite score.
+    # Rolls within this fraction of a duration compete on what follows: the
+    # "warn" criteria's clean time, then the composite score.
     ROLL_DURATION_TOLERANCE = 0.01
+    # Fraction of the longest visible duration a roll may give up to meet
+    # the "warn" criteria.
+    ROLL_WARN_TOLERANCE = 0.05
 
     def __init__(self, line1: str, line2: str, **custom_limits):
         """
@@ -224,11 +228,15 @@ class Visibility:
             criterion ("power", "star_tracker", "trace", "radiator"),
             overriding ``ROLL_WEIGHTS`` and ``ROLL_REACTIONS`` entry by
             entry. A reaction of "drop" (the default for all four) makes a
-            failing timestep not visible; "warn" or "ignore" leaves
-            visibility alone and only lowers the roll's score.
-            ``roll_duration_tolerance`` (default 0.01) is the fraction of the
-            longest visible duration within which rolls compete on their
-            score. See ``roll.py``.
+            failing timestep not visible; "warn" leaves visibility alone
+            and makes the criterion a goal: the roll is chosen, in criterion
+            order, to pass it over as much visible time as it can, then to
+            miss it by the least; "ignore" leaves it out of the choice.
+            ``roll_warn_tolerance`` (default 0.05) is the fraction of the
+            longest visible duration a roll may give up to meet the "warn"
+            criteria; ``roll_duration_tolerance`` (default 0.01) the
+            fraction within which rolls compete on what follows (the next
+            "warn" criterion, then the score). See ``roll.select_roll``.
         """
         # Validate TLE lines
         if not line1 or not line2:
@@ -331,6 +339,14 @@ class Visibility:
             raise ValueError(
                 "roll_duration_tolerance must be in [0, 1), "
                 f"got {self.roll_duration_tolerance}"
+            )
+        self.roll_warn_tolerance = float(
+            custom_limits.get("roll_warn_tolerance", self.ROLL_WARN_TOLERANCE)
+        )
+        if not 0 <= self.roll_warn_tolerance < 1:
+            raise ValueError(
+                "roll_warn_tolerance must be in [0, 1), "
+                f"got {self.roll_warn_tolerance}"
             )
 
         # Spacecraft roll angle about boresight (None = Sun-constrained)
@@ -1694,9 +1710,11 @@ class Visibility:
           each on solar power, the star trackers, the NIRDA trace (with
           ``use_trace_sweep``; a target without a Gaia star skips it with
           a warning) and the radiator (with ``radiator_sun_min``), and
-          hold the single roll observing the most timesteps, within
-          ``roll_duration_tolerance``, that scores best (``roll.py``,
-          ``get_roll_table``). A timestep is observed where the boresight
+          hold one roll (``roll.select_roll``, ``get_roll_table``): among
+          those observing within ``roll_warn_tolerance`` of the most
+          timesteps, the one best meeting the "warn" criteria in order,
+          then observing the most within ``roll_duration_tolerance``,
+          then scoring best. A timestep is observed where the boresight
           keep-outs and every criterion whose ``roll_reactions`` entry is
           "drop" pass. When no roll observes a single timestep, criteria
           are given up least important first until some roll would, and

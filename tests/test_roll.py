@@ -57,6 +57,91 @@ def test_select_roll_scores_only_visible_samples_and_ties():
     assert roll.select_roll(_table(np.zeros((2, 3)), np.zeros((2, 3)))) is None
 
 
+def _soft_table(visible, criteria):
+    """A RollTable whose boresight is clear and whose only "drop" criterion
+    ``v`` passes where ``visible`` says; ``criteria`` maps a name to
+    ``(reaction, passed, shortfall, score)``, each (n_rolls, n_samples)."""
+    visible = np.asarray(visible, dtype=bool)
+    n_rolls, n_samples = visible.shape
+    table = _table(visible, np.zeros(visible.shape))
+    table.criteria = [roll.RollCriterion("v", False, 0.0, "drop", measure=None)]
+    table.metric, table.passed, table.score = {}, {}, {}
+    table.evaluated, table.shortfall = {}, {}
+    rows = {"v": ("drop", visible, np.zeros(visible.shape), np.zeros(visible.shape))}
+    for name, (reaction, passed, shortfall, score) in {**rows, **criteria}.items():
+        if name != "v":
+            table.criteria.append(
+                roll.RollCriterion(name, False, 1.0, reaction, measure=None)
+            )
+        table.passed[name] = np.asarray(passed, dtype=bool)
+        table.shortfall[name] = np.asarray(shortfall, dtype=float)
+        table.score[name] = table.metric[name] = np.asarray(score, dtype=float)
+        table.evaluated[name] = np.ones(n_rolls, bool)
+    return table
+
+
+def test_a_warn_criterion_buys_time_within_the_warn_tolerance():
+    """Roll 0 sees the most but fails the "warn" criterion throughout; roll 1
+    sees 3% less and passes; roll 2 passes but sees 10% less. Within a 5%
+    warn tolerance roll 1 is held; with none the longest is; set to
+    "ignore" the criterion plays no part."""
+    visible = [[1] * 100, [1] * 97 + [0] * 3, [1] * 90 + [0] * 10]
+    passed = [[0] * 100, [1] * 100, [1] * 100]
+    shortfall = [[5.0] * 100, [0.0] * 100, [0.0] * 100]
+    score = [[0.0] * 100, [0.5] * 100, [1.0] * 100]
+    table = _soft_table(visible, {"r": ("warn", passed, shortfall, score)})
+    assert roll.select_roll(table, tolerance=0.01, warn_tolerance=0.05) == 1
+    assert roll.select_roll(table, tolerance=0.01) == 0
+    assert roll.select_roll(table, tolerance=0.01, warn_tolerance=0.2) == 1
+    ignored = _soft_table(visible, {"r": ("ignore", passed, shortfall, score)})
+    assert roll.select_roll(ignored, tolerance=0.01, warn_tolerance=0.2) == 0
+
+
+def test_warn_criteria_in_order_clean_time_then_least_miss():
+    """The first "warn" criterion decides before the second: the most clean
+    time, then the smallest worst miss (rounded up to SHORTFALL_STEP, so near
+    misses tie and the next criterion decides)."""
+    visible = np.ones((3, 10), bool)
+    # Trace: rolls 0 and 1 pass on 8 of 10, roll 2 on 6
+    trace = np.ones((3, 10), bool)
+    trace[:2, :2] = trace[2, :4] = False
+    trace_miss = np.where(trace, 0.0, 3.0)
+    # Radiator: roll 1 passes where roll 0 misses by 20 deg
+    radiator = np.ones((3, 10), bool)
+    radiator[0, 5:] = False
+    radiator_miss = np.where(radiator, 0.0, 20.0)
+    criteria = {
+        "trace": ("warn", trace, trace_miss, np.zeros((3, 10))),
+        "radiator": ("warn", radiator, radiator_miss, np.zeros((3, 10))),
+    }
+    assert roll.select_roll(_soft_table(visible, criteria), tolerance=0.01) == 1
+
+    # Equal clean time: the smaller worst miss wins, a sub-step difference
+    # ties and leaves the choice to the radiator
+    trace_miss = np.where(trace, 0.0, 3.0)
+    trace_miss[1] = np.where(trace[1], 0.0, 9.0)
+    criteria["trace"] = ("warn", trace, trace_miss, np.zeros((3, 10)))
+    assert roll.select_roll(_soft_table(visible, criteria), tolerance=0.01) == 0
+    trace_miss[1] = np.where(trace[1], 0.0, 2.6)
+    criteria["trace"] = ("warn", trace, trace_miss, np.zeros((3, 10)))
+    assert roll.select_roll(_soft_table(visible, criteria), tolerance=0.01) == 1
+
+
+def test_when_no_roll_passes_the_least_miss_wins_and_later_goals_count():
+    """No roll passes the trace anywhere: the smallest miss wins, and between
+    equal misses the radiator still decides."""
+    visible = np.ones((3, 6), bool)
+    trace = np.zeros((3, 6), bool)
+    trace_miss = np.array([[4.0] * 6, [1.5] * 6, [1.2] * 6])
+    radiator = np.ones((3, 6), bool)
+    radiator[1, :3] = False
+    criteria = {
+        "trace": ("warn", trace, trace_miss, np.zeros((3, 6))),
+        "radiator": ("warn", radiator, np.where(radiator, 0, 10.0), np.zeros((3, 6))),
+    }
+    assert roll.select_roll(_soft_table(visible, criteria), tolerance=0.0) == 2
+
+
 def test_reactions_and_relaxation_in_visible():
     """Only "drop" criteria and the boresight limit visibility."""
     boresight = np.array([True, True, False])
@@ -80,6 +165,9 @@ def test_composite_is_the_weighted_mean_of_scored_criteria():
         table.passed[name] = np.array([True])
         table.evaluated[name] = np.array([True])
     np.testing.assert_allclose(table.composite(), [[(3 * 0.5 + 1.0) / 4, 1.5 / 4]])
+    # An ignored criterion is left out
+    table.criteria[0] = roll.RollCriterion("power", True, 3.0, "ignore", measure=None)
+    np.testing.assert_allclose(table.composite(), [[1.0, 0.0]])
 
 
 # =====================================================================================
@@ -132,6 +220,20 @@ def test_get_roll_table_contents_and_pruning(monkeypatch):
     full = vis.get_roll_table(TARGET, TIMES, prune=False, **kwargs)
     assert full.evaluated["radiator"].all()
     assert roll.select_roll(full) == roll.select_roll(table)
+    # Shortfalls: 0 where passing, how far the metric misses where failing
+    for name in names:
+        passed = full.passed[name]
+        shortfall = full.shortfall[name]
+        assert np.all(shortfall[passed] == 0) and np.all(shortfall[~passed] > 0)
+    np.testing.assert_allclose(
+        full.shortfall["radiator"],
+        np.maximum(60 - full.metric["radiator"], 0),
+    )
+    # A second clear tracker scores; one, when one is required, does not
+    trackers = full.metric["star_tracker"]
+    tracker_score = full.score["star_tracker"]
+    assert np.all(tracker_score[trackers == 2] == 1)
+    assert np.all(tracker_score[trackers < 2] == 0)
 
 
 def test_nothing_visible_still_holds_a_roll():
@@ -150,7 +252,8 @@ def test_nothing_visible_still_holds_a_roll():
 # =====================================================================================
 def test_radiator_keepout_in_roll_search():
     """With the keep-out dropping, no visible timestep violates it; with it
-    warning, the search sees as much as without it."""
+    warning, the search gives up at most roll_warn_tolerance of the time to
+    keep the radiator clear for at least as long as without it."""
     kwargs = dict(optimize_roll=True, roll_step=2 * u.deg, min_power_frac=0.6)
     on = Visibility(LINE1, LINE2, radiator_sun_min=90 * u.deg)
     result = on.get_visibility(TARGET, TIMES, **kwargs)
@@ -160,7 +263,12 @@ def test_radiator_keepout_in_roll_search():
     warn = Visibility(
         LINE1, LINE2, radiator_sun_min=90 * u.deg, roll_reactions={"radiator": "warn"}
     ).get_visibility(TARGET, TIMES, **kwargs)
-    assert warn["n_visible"] >= off["n_visible"] * (1 - on.roll_duration_tolerance)
+    assert warn["n_visible"] >= off["n_visible"] * (1 - on.roll_warn_tolerance)
+
+    def clear(result):
+        return int(np.sum(result["visible"] & (result["radiator_sun_angle"] >= 90)))
+
+    assert clear(warn) >= clear(off)
 
 
 def test_radiator_keepout_at_fixed_roll_and_in_constraints():
@@ -202,6 +310,9 @@ def test_sun_constrained_attitude_keeps_radiator_clear():
 def test_settings_validation():
     with pytest.raises(ValueError):
         Visibility(LINE1, LINE2, roll_duration_tolerance=1.0)
+    with pytest.raises(ValueError):
+        Visibility(LINE1, LINE2, roll_warn_tolerance=-0.1)
+    assert Visibility(LINE1, LINE2).roll_warn_tolerance == 0.05
     with pytest.raises(ValueError):
         Visibility(LINE1, LINE2, roll_reactions={"radiator": "keep"})
     with pytest.raises(TypeError):
