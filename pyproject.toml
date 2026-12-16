@@ -78,3 +78,9 @@ filterwarnings = [
 [build-system]
 requires = ["poetry-core>=2.2"]
 build-backend = "poetry.core.masonry.api"
+
+[tool.uv]
+# gaiaoffline 1.0.3 pins lxml<6, and lxml 5.x has no wheels for Python 3.14,
+# so uv tries to build it from source and fails. lxml 6 works with gaiaoffline.
+# Only uv reads this; it is not part of the published package metadata.
+override-dependencies = ["lxml>=6"]

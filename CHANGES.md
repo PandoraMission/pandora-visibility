@@ -1,4 +1,4 @@
-# v2.2.0 (unreleased)
+# v2.2.0 (2026-12-16)
 - **Behavior change**: the roll search judges rolls on an ordered list of criteria (power, star trackers, NIRDA trace, radiator), each giving a metric, a pass/fail verdict, a score and a shortfall (how far a failure misses). Picks can move from v2.1.0.
     - `roll_reactions` per criterion: "drop" (default) is a hard limit, making failing timesteps not visible; "warn" lets them count, lowering the roll's quality; "ignore" leaves the criterion unmeasured (an ignored trace does not even query the star field). A power floor no roll reaches now leaves nothing visible instead of being ignored.
     - Power and the star trackers are pass/fail (`roll_weights` 0). The trace (1.2) and the radiator (1.0) are scored on how far they clear their keep-outs: 0 at the floor, rising to 1 (the trace once every neighbor is `trace.KEEPOUT_RAMP` px clear, the radiator only with the Sun straight behind it, 180 deg) and falling to -1 below it in proportion to the miss. A timestep's quality (`RollTable.quality`) is their weighted mean, -1 where a pass/fail criterion set to "warn" fails.
