@@ -405,22 +405,22 @@ class TestKeepout:
 
     def test_faint_neighbor_limits_and_ramp(self):
         assert _keepout(_across(14.0, self.faint))[1] < 0
-        score, margin = _keepout(_across(20.0, self.faint))
+        score, margin = _keepout(_across(25.0, self.faint))
         assert score == pytest.approx(0.5, abs=1e-3)
-        assert margin == pytest.approx(5.0, abs=1e-2)
-        assert _keepout(_across(-30.0, self.faint))[0] == 1.0
+        assert margin == pytest.approx(10.0, abs=1e-2)
+        assert _keepout(_across(-40.0, self.faint))[0] == 1.0
 
     def test_near_equal_neighbor_needs_more_room(self):
         assert _keepout(_across(18.0, self.near))[1] < 0
-        assert _keepout(_across(25.0, self.near))[0] == pytest.approx(0.5, abs=1e-3)
+        assert _keepout(_across(30.0, self.near))[0] == pytest.approx(0.5, abs=1e-3)
 
     def test_brighter_neighbor_must_leave_the_roi(self):
         """The flight pivot is column 39 of 80: pixel edges -39.5 and +40.5."""
         assert _keepout(_across(35.0, self.bright))[1] < 0
         assert _keepout(_across(-38.0, self.bright))[1] < 0
-        for column in (43.0, -42.0):
+        for column in (50.5, -49.5):
             score, margin = _keepout(_across(column, self.bright))
-            assert margin == pytest.approx(2.5, abs=1e-2)
+            assert margin == pytest.approx(10.0, abs=1e-2)
             assert score == pytest.approx(0.5, abs=1e-2)
 
     def test_uncounted_neighbors(self):
@@ -432,7 +432,7 @@ class TestKeepout:
         assert _keepout(_field([], [], [])) == (1.0, np.inf)
 
     def test_scores_multiply(self):
-        score, _ = _keepout(_across([20.0, -20.0], [self.faint, self.faint]))
+        score, _ = _keepout(_across([25.0, -25.0], [self.faint, self.faint]))
         assert score == pytest.approx(0.25, abs=1e-3)
 
     def test_worst_case_over_roll_uncertainty(self):
@@ -542,7 +542,7 @@ class TestRollSearchWithTrace:
         self, monkeypatch, target_coord, times
     ):
         """A neighbor on the trace at the default roll moves the held roll to
-        a clean one observing as much, within the duration tolerance."""
+        a clean one observing as much, give or take roll_warn_tolerance."""
         vis = Visibility(_LINE1, _LINE2)
         default = vis.get_visibility(target_coord, times, optimize_roll=True)
         default_roll = float(default["roll_deg"][0])
@@ -563,8 +563,7 @@ class TestRollSearchWithTrace:
             vis.get_visibility(target_coord, times, roll=roll * u.deg)["n_visible"]
             for roll in rolls[clean]
         ]
-        tolerance = vis.roll_duration_tolerance
-        assert result["n_visible"] >= (1 - tolerance) * max(counts)
+        assert result["n_visible"] * (1 + vis.roll_warn_tolerance) >= max(counts)
 
     def test_no_clean_roll_means_not_visible(self, monkeypatch, target_coord, times):
         """A neighbor on top of the target spoils every roll."""
@@ -577,7 +576,7 @@ class TestRollSearchWithTrace:
         assert not np.any(result["visible"])
         assert not np.any(result["trace_ok"])
         np.testing.assert_array_equal(result["roll_deg"], default["roll_deg"])
-        assert np.all(result["trace_best_score"] == 0.0)
+        assert np.all(result["trace_best_score"] < 0.0)
         assert np.all(np.isnan(result["solar_power_frac"]))
 
     def test_target_without_gaia_star_skips_check(

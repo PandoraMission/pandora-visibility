@@ -6,25 +6,29 @@ Everything that decides a roll lives here; ``visibility.py`` keeps the geometry
 
 Rolls are judged on an ordered list of criteria (:func:`roll_criteria`), most
 important first: solar power, star trackers, NIRDA trace, radiator. Each gives
-every roll, or every roll at every sample, a raw metric, a pass/fail verdict and
-a score in [0, 1], and a shortfall: how far a failure misses, 0 when passing.
+every roll, or every roll at every sample, a raw metric, a pass/fail verdict, a
+score and a shortfall (how far a failure misses, 0 when passing). The score is
+0 at the criterion's floor, rises to 1 above it (the trace stops rising
+``trace.KEEPOUT_RAMP`` px past its keep-out, the radiator only with the Sun
+straight behind it) and falls to -1 below it, in proportion to the miss.
+
 A criterion's reaction says what a failure does: ``"drop"`` makes the failing
-samples not visible (a hard limit); ``"warn"`` makes the criterion a goal the
-roll is chosen to meet as fully as it can, the short-term scheduler logging
-the roll held when it still fails; ``"ignore"`` leaves it out of the choice.
+samples not visible (a hard limit); ``"warn"`` lets them count, the failure
+lowering the roll's quality and the short-term scheduler logging the roll held;
+``"ignore"`` leaves the criterion out: it is not measured at all.
 :func:`evaluate_rolls` runs the criteria in order and stops evaluating a roll
 once a ``"drop"`` criterion leaves it nothing visible, so expensive criteria
 only run on rolls still in play. The result is a :class:`RollTable`.
 
-:func:`select_roll` then narrows the rolls step by step: those within
-``warn_tolerance`` of the longest visible duration; for each ``"warn"``
-criterion in order, those with the most visible time passing it (and the
-``"warn"`` criteria before it), then those missing it by the least; those
-within ``tolerance`` of the longest duration left; and of those, the one with
-the highest composite score (the weighted mean score of the criteria not
-ignored) averaged over its visible samples. A caller with its own idea of a
-visible sample, such as the short-term scheduler with its gap tolerances,
-edits the table's visibility and selects again.
+Power and the star trackers are pass/fail (weight 0): they decide visibility
+and nothing else. The trace and the radiator are scored (weights 1.2 and 1):
+their weighted mean score is a sample's quality (:meth:`RollTable.quality`),
+-1 where a pass/fail criterion set to ``"warn"`` fails. :func:`select_roll`
+holds the roll with the most visible time, each sample counted ``1 + rate *
+(quality + 1) / 2``: the best quality is worth ``rate`` of the time, a small
+gain only a little. A caller with its own idea of a visible sample, such as the
+short-term scheduler with its gap tolerances, edits the table's visibility and
+selects again.
 
 Adding a criterion is one measure function and one entry in
 :func:`roll_criteria`.
@@ -44,16 +48,12 @@ __all__ = [
     "RollTable",
     "roll_criteria",
     "evaluate_rolls",
+    "roll_values",
     "select_roll",
     "best_roll",
 ]
 
 REACTIONS = ("drop", "warn", "ignore")
-# Shortfalls closer than this count as equal when choosing the roll that
-# misses a "warn" criterion by the least, so a later criterion can still
-# decide between near-equal misses: solar power fraction, trackers, trace
-# margin in px, radiator-Sun angle in deg.
-SHORTFALL_STEP = {"power": 0.01, "star_tracker": 1.0, "trace": 1.0, "radiator": 1.0}
 # Samples per pass when building per-sample geometry. Each pass holds a few
 # (n_rolls, 3, SAMPLE_CHUNK) float arrays, ~18 MB apiece at 1 deg steps, so a
 # months-long call stays within memory.
@@ -75,15 +75,16 @@ class RollCriterion:
         True when the criterion has one value per roll (it does not change
         over the samples), False for one value per roll per sample.
     weight : float
-        Relative weight in the composite score; 0 for a pass/fail criterion.
+        Relative weight in the quality score; 0 for a pass/fail criterion.
     reaction : str
         One of :data:`REACTIONS`.
     measure : callable
         ``measure(sweep, rows) -> (metric, passed, score, shortfall)`` for
         the roll rows given, each of shape (len(rows),) when ``per_roll``
-        else (len(rows), n_samples). ``score`` is 0 at the threshold and
-        below, rising to 1; ``shortfall`` is 0 where passing, else how far
-        the metric misses the threshold, in its units.
+        else (len(rows), n_samples). ``score`` is 0 at the threshold,
+        rising to 1 above it and falling to -1 below it; ``shortfall`` is 0
+        where passing, else how far the metric misses the threshold, in its
+        units.
     """
 
     name: str
@@ -96,10 +97,11 @@ class RollCriterion:
 def roll_criteria(visibility, trace_field=None) -> list:
     """The active criteria for ``visibility``, most important first.
 
-    Power is always judged. The star trackers are judged when any tracker
-    keep-out is active, the NIRDA trace when a ``trace_field`` is given, and
-    the radiator when ``radiator_sun_min`` is above 0. Weights and reactions
-    come from ``visibility.roll_weights`` and ``visibility.roll_reactions``.
+    Power is judged always, the star trackers when any tracker keep-out is
+    active, the NIRDA trace when a ``trace_field`` is given, and the radiator
+    when ``radiator_sun_min`` is above 0; a criterion whose reaction is
+    ``"ignore"`` never is. Weights and reactions come from
+    ``visibility.roll_weights`` and ``visibility.roll_reactions``.
 
     Parameters
     ----------
@@ -129,6 +131,7 @@ def roll_criteria(visibility, trace_field=None) -> list:
             measure=measure,
         )
         for name, per_roll, measure in active
+        if visibility.roll_reactions[name] != "ignore"
     ]
 
 
@@ -196,10 +199,11 @@ def _measure_power(sweep, rows):
         )
     passed = mean_power >= floor
     shortfall = np.where(passed, 0.0, floor - mean_power)
+    below = -np.clip(shortfall / floor, 0, 1) if floor > 0 else np.zeros(len(rows))
     if floor >= 1:
-        return mean_power, passed, passed.astype(float), shortfall
-    score = np.clip((mean_power - floor) / (1 - floor), 0, 1)
-    return mean_power, passed, score, shortfall
+        return mean_power, passed, np.where(passed, 1.0, below), shortfall
+    above = np.clip((mean_power - floor) / (1 - floor), 0, 1)
+    return mean_power, passed, np.where(passed, above, below), shortfall
 
 
 def _measure_star_trackers(sweep, rows):
@@ -207,7 +211,8 @@ def _measure_star_trackers(sweep, rows):
 
     The metric is the number of constrained trackers passing. The score is
     0 with just the trackers required clear, rising to 1 with every
-    constrained tracker clear; the shortfall is the trackers missing.
+    constrained tracker clear, and -1 short of them; the shortfall is the
+    trackers missing.
     """
     vis = sweep.visibility
     pre = sweep.pre
@@ -238,9 +243,9 @@ def _measure_star_trackers(sweep, rows):
     required = min(vis.st_required, len(constrained))
     spare = len(constrained) - required
     if spare > 0:
-        score = np.where(passed, np.clip((n_passing - required) / spare, 0, 1), 0.0)
+        score = np.where(passed, np.clip((n_passing - required) / spare, 0, 1), -1.0)
     else:
-        score = passed.astype(float)
+        score = np.where(passed, 1.0, -1.0)
     shortfall = np.where(passed, 0.0, np.maximum(required - n_passing, 1)).astype(float)
     return n_passing, passed, score, shortfall
 
@@ -297,25 +302,32 @@ def _sweep_tracker(
 def _measure_trace(sweep, rows):
     """NIRDA trace keep-out (``trace.keepout``): fails with a neighbor inside
     its keep-out at any roll within the roll uncertainty. The metric is the
-    smallest margin to a keep-out, in pixels."""
+    smallest margin to a keep-out, in pixels. A passing roll scores as
+    ``trace.keepout`` does, 1 once every neighbor is ``trace.KEEPOUT_RAMP``
+    px clear; a failing one scores its margin over that ramp, down to -1."""
     vis = sweep.visibility
     score, margin = trace.keepout(
         sweep.roll_degs[rows], sweep.trace_field, vis.nirda_roi_x, vis.nirda_roi_y
     )
-    return margin, margin >= 0, score, np.maximum(-margin, 0.0)
+    passed = margin >= 0
+    below = np.maximum(np.where(passed, 0.0, margin) / trace.KEEPOUT_RAMP, -1.0)
+    return margin, passed, np.where(passed, score, below), np.maximum(-margin, 0.0)
 
 
 def _measure_radiator(sweep, rows):
     """Angle between body +X (the radiator) and the Sun, against
-    ``radiator_sun_min``; scores 1 with the Sun straight behind the radiator."""
+    ``radiator_sun_min``. The score rises from 0 at the keep-out to 1 with
+    the Sun straight behind the radiator (180 deg) and falls to -1 with the
+    Sun straight on it (0 deg)."""
     angle = np.rad2deg(np.arccos(sweep.sun_cosine(sweep.x_payload[rows])))
     limit = sweep.visibility.radiator_sun_min.to(u.deg).value
-    return (
-        angle,
-        angle >= limit,
-        np.clip((angle - limit) / (180.0 - limit), 0, 1),
-        np.maximum(limit - angle, 0.0),
+    passed = angle >= limit
+    score = np.where(
+        passed,
+        (angle - limit) / max(180.0 - limit, 1e-9),
+        (angle - limit) / max(limit, 1e-9),
     )
+    return angle, passed, np.clip(score, -1, 1), np.maximum(limit - angle, 0.0)
 
 
 # =====================================================================================
@@ -377,10 +389,8 @@ class RollTable:
 
     def per_sample(self, values, criterion, rows=None) -> np.ndarray:
         """(n_rows, n_samples) view of a criterion's per-roll or per-sample
-        array at ``rows`` (default every roll)."""
-        if rows is None:
-            rows = np.arange(len(self.roll_degs))
-        values = np.asarray(values)[rows]
+        array at ``rows``; None (default) takes ``values`` whole."""
+        values = np.asarray(values) if rows is None else np.asarray(values)[rows]
         if criterion.per_roll:
             return np.repeat(values[:, np.newaxis], len(self.sample_weights), axis=1)
         return values
@@ -406,12 +416,13 @@ class RollTable:
             visible &= self.evaluated[criterion.name][:, np.newaxis]
         return visible
 
-    def composite(self, rows=None) -> np.ndarray:
-        """(n_rows, n_samples) weighted mean score of the weighted criteria
-        not set to ``"ignore"``.
+    def quality(self, rows=None) -> np.ndarray:
+        """(n_rows, n_samples) quality in [-1, 1]: the weighted mean score
+        of the weighted criteria, and -1 where a pass/fail (weight 0)
+        criterion set to ``"warn"`` fails.
 
-        Zero everywhere when no such criterion carries weight; NaN where
-        one was not measured.
+        1 everywhere it is not lowered when no criterion carries weight. A
+        score not measured counts as -1.
 
         Parameters
         ----------
@@ -420,17 +431,23 @@ class RollTable:
         """
         if rows is None:
             rows = np.arange(len(self.roll_degs))
-        total = np.zeros((len(rows), len(self.sample_weights)))
+        rows = np.asarray(rows)
+        shape = (len(rows), len(self.sample_weights))
+        total = np.zeros(shape)
         weight_sum = 0.0
+        failing = np.zeros(shape, dtype=bool)
         for criterion in self.criteria:
-            if criterion.weight <= 0 or criterion.reaction == "ignore":
+            if criterion.reaction == "ignore":
                 continue
-            score = self.score[criterion.name][rows]
-            total += criterion.weight * (
-                score[:, np.newaxis] if criterion.per_roll else score
-            )
-            weight_sum += criterion.weight
-        return total / weight_sum if weight_sum > 0 else total
+            if criterion.weight > 0:
+                score = np.nan_to_num(self.score[criterion.name][rows], nan=-1.0)
+                total += criterion.weight * self.per_sample(score, criterion, None)
+                weight_sum += criterion.weight
+            elif criterion.reaction == "warn":
+                passed = self.passed[criterion.name][rows]
+                failing |= ~self.per_sample(passed, criterion, None)
+        quality = total / weight_sum if weight_sum > 0 else np.ones(shape)
+        return np.where(failing, -1.0, quality)
 
 
 def evaluate_rolls(
@@ -467,10 +484,10 @@ def evaluate_rolls(
         Floor on a roll's mean solar power over the samples; None applies
         none.
     weights : np.ndarray, optional
-        (n_samples,) weight of each sample in a duration, default 1.
-        Integer weights keep durations exact, so one group of samples can
-        be ranked strictly above another by giving it a weight larger than
-        the other group's total.
+        (n_samples,) weight of each sample in a duration, default 1. One
+        group of samples is ranked strictly above another by giving each a
+        weight larger than ``1 + rate`` times the other group's total in
+        :func:`select_roll` (twice it always is).
     prune : bool, optional
         Stop measuring a roll once a ``"drop"`` criterion leaves it no
         visible sample (default). False measures every roll on every
@@ -534,28 +551,39 @@ def evaluate_rolls(
 # =====================================================================================
 # Selection
 # =====================================================================================
-def select_roll(table, visible=None, tolerance=0.0, warn_tolerance=None):
-    """Row of the roll to hold.
+def roll_values(table, visible=None, rate=0.0) -> np.ndarray:
+    """(n_rolls,) what each roll is worth to :func:`select_roll`.
 
-    The rolls are narrowed in turn, durations weighted by the sample
-    weights:
+    Each visible sample counts its weight times ``1 + rate * (quality + 1)
+    / 2`` (:meth:`RollTable.quality`): a roll of the best quality is worth
+    ``1 + rate`` times its visible time, one of the worst its visible time.
 
-    1. Those whose visible duration is within ``warn_tolerance`` of the
-       longest: the time a roll may give up to meet the ``"warn"``
-       criteria.
-    2. For each ``"warn"`` criterion, most important first: those whose
-       clean duration (visible, passing it and the ``"warn"`` criteria
-       before it) is within ``tolerance`` of the most; then those whose
-       worst shortfall over their failing clean samples is the least
-       (rounded up to ``SHORTFALL_STEP``). When no roll passes it at any
-       clean sample, only the shortfall decides and the clean samples
-       stay as they were, so the criteria after it still count.
-    3. Those within ``tolerance`` of the longest visible duration left.
-    4. The highest composite score averaged over its visible samples.
-       Ties go to the longer duration, then the lower row.
+    Parameters
+    ----------
+    table : RollTable
+    visible : np.ndarray, optional
+        (n_rolls, n_samples) bool; default ``table.visible()``.
+    rate : float, optional
+        Fraction of its time the best quality is worth over the worst.
+    """
+    if visible is None:
+        visible = table.visible()
+    counted = np.where(visible, table.sample_weights, 0).astype(float)
+    if rate <= 0:
+        return counted.sum(axis=1)
+    worth = 1.0 + rate * (np.clip(table.quality(), -1, 1) + 1.0) / 2.0
+    return (counted * worth).sum(axis=1)
 
-    With no ``"warn"`` criterion this is the longest visible roll, or the
-    best scored within ``tolerance`` of it.
+
+def select_roll(table, visible=None, rate=0.0):
+    """Row of the roll to hold: the one worth the most (:func:`roll_values`).
+
+    Visible time and quality trade at ``rate``: with 0.05 a roll gives up
+    at most 5% of its time for the best trace and radiator over the worst,
+    and only a little for a small gain. Equal worth goes to the longer
+    visible duration, then to more samples with every tracker clear, then
+    to more mean solar power over the visible samples, then to the lower
+    row; power and the trackers thus only break ties.
 
     Parameters
     ----------
@@ -563,13 +591,10 @@ def select_roll(table, visible=None, tolerance=0.0, warn_tolerance=None):
     visible : np.ndarray, optional
         (n_rolls, n_samples) bool, which samples count as visible; default
         ``table.visible()``.
-    tolerance : float, optional
-        Fraction of a duration a roll may fall short by and still compete
-        on what follows.
-    warn_tolerance : float, optional
-        Fraction of the longest visible duration a roll may fall short by
-        and still compete on the ``"warn"`` criteria; default
-        ``tolerance``, and never less than it.
+    rate : float, optional
+        Fraction of its time the best quality is worth over the worst
+        (``Visibility.roll_warn_tolerance``); 0 holds the longest visible
+        roll.
 
     Returns
     -------
@@ -580,49 +605,20 @@ def select_roll(table, visible=None, tolerance=0.0, warn_tolerance=None):
         visible = table.visible()
     weights = table.sample_weights
     duration = visible @ weights
-    longest = duration.max()
-    if longest <= 0:
+    if duration.max() <= 0:
         return None
-    band = tolerance if warn_tolerance is None else max(tolerance, warn_tolerance)
-    rows = np.flatnonzero(duration >= (1.0 - band) * longest)
-    clean = visible[rows]
-
-    shortfalls = table.shortfall or {}
-    for criterion in table.criteria:
-        if criterion.reaction != "warn":
-            continue
-        passing = clean & table.per_sample(
-            table.passed[criterion.name], criterion, rows
-        )
-        clean_duration = passing @ weights
-        most = clean_duration.max()
-        if most > 0:
-            keep = clean_duration >= (1.0 - tolerance) * most
-            rows, clean, passing = rows[keep], clean[keep], passing[keep]
-        if criterion.name in shortfalls:
-            miss = table.per_sample(shortfalls[criterion.name], criterion, rows)
-            miss = np.nan_to_num(miss, nan=np.inf)
-        else:
-            miss = np.ones(clean.shape)
-        miss = np.where(clean & ~passing, miss, 0.0)
-        step = SHORTFALL_STEP.get(criterion.name, 0.0)
-        worst = miss.max(axis=1)
-        if step > 0:
-            worst = np.ceil(worst / step - 1e-9)
-        keep = worst <= worst.min()
-        rows, clean, passing = rows[keep], clean[keep], passing[keep]
-        if most > 0:
-            clean = passing
-
-    duration = visible[rows] @ weights
-    keep = duration >= (1.0 - tolerance) * duration.max()
-    rows = rows[keep]
-    counted = np.where(visible[rows], weights, 0).astype(float)
-    composite = np.nan_to_num(table.composite(rows))
-    mean_score = (composite * counted).sum(axis=1) / counted.sum(axis=1)
+    value = roll_values(table, visible, rate)
+    # Values a rounding error apart tie
+    value = np.round(value / value.max(), 12)
+    trackers = (visible & table.tracker_ok[0] & table.tracker_ok[1]) @ weights
+    counted = np.where(visible, weights, 0).astype(float)
+    power = (np.nan_to_num(table.solar) * counted).sum(axis=1) / np.maximum(
+        counted.sum(axis=1), 1e-12
+    )
+    rows = np.arange(len(table.roll_degs))
     # lexsort orders by its last key first
-    order = np.lexsort((rows, -duration[keep], -mean_score))
-    return int(rows[order[0]])
+    order = np.lexsort((rows, -power, -trackers, -duration, -value))
+    return int(order[0])
 
 
 def _relaxation_steps(table) -> list:
@@ -651,8 +647,7 @@ def best_roll(
     """Best single roll held over one set of precomputed samples.
 
     The search behind ``Visibility.get_visibility(optimize_roll=True)``:
-    :func:`evaluate_rolls`, then :func:`select_roll` with
-    ``visibility.roll_duration_tolerance`` and
+    :func:`evaluate_rolls`, then :func:`select_roll` at the rate
     ``visibility.roll_warn_tolerance``. When no roll has a visible
     sample, every roll is measured on every criterion and criteria are given
     up one at a time (:func:`_relaxation_steps`) until some roll would be
@@ -676,10 +671,10 @@ def best_roll(
         solar_power_frac : (n_samples,) float, NaN where not visible.
         radiator_sun_angle : (n_samples,) float, body +X to Sun angle at that
             roll, in degrees.
-        roll_score : float, composite score at that roll averaged over its
-            visible samples (NaN with none visible).
-        trace_score : float, trace keep-out score at that roll (NaN
-            without a trace check).
+        roll_score : float, quality (:meth:`RollTable.quality`) at that
+            roll averaged over its visible samples (NaN with none visible).
+        trace_score : float, trace score at that roll, below 0 when it
+            fails the keep-out (NaN without a trace check).
         trace_ok : bool, whether that roll passes the trace keep-out (True
             without a trace check).
         trace_contamination : float, robust trace contamination at that
@@ -695,29 +690,31 @@ def best_roll(
         min_power_frac=min_power_frac,
         weights=weights,
     )
-    tolerances = dict(
-        tolerance=visibility.roll_duration_tolerance,
-        warn_tolerance=getattr(visibility, "roll_warn_tolerance", None),
-    )
+    rate = getattr(visibility, "roll_warn_tolerance", 0.0)
     table = evaluate_rolls(visibility, target_unit, pre, roll_degs, **inputs)
-    best = select_roll(table, **tolerances)
+    best = select_roll(table, rate=rate)
     if best is None:
         table = evaluate_rolls(
             visibility, target_unit, pre, roll_degs, prune=False, **inputs
         )
+        # Nothing is visible whatever is held, so quality plays no part: the
+        # roll that would see the most, then the tie-breaks
         relaxed = []
         for name in _relaxation_steps(table):
             relaxed.append(name)
-            best = select_roll(table, table.visible(relaxed), **tolerances)
+            best = select_roll(table, table.visible(relaxed))
             if best is not None:
                 break
         else:
-            best = int(np.argmax(table.metric["power"]))
+            sweep = _Sweep(visibility, target_unit, pre, table.roll_degs, None, None)
+            cos_sy = sweep.sun_cosine(sweep.y_payload)
+            solar = np.cos(np.pi / 2 - np.arccos(np.abs(cos_sy)))
+            best = int(np.argmax(solar.mean(axis=1)))
 
     visible = table.visible()[best]
     counted = np.where(visible, table.sample_weights, 0).astype(float)
     roll_score = (
-        float((table.composite([best])[0] * counted).sum() / counted.sum())
+        float((table.quality([best])[0] * counted).sum() / counted.sum())
         if counted.sum() > 0
         else np.nan
     )

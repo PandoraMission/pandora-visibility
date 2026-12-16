@@ -1571,20 +1571,34 @@ class TestOptimizeRoll:
             ]
             assert int(held.sum()) <= result["n_visible"]
 
-    def test_ties_go_to_solar_power(self, vis_st, target_coord, times):
-        """Among the rolls observing the most, the best lit one wins."""
+    def test_ties_go_to_trackers_then_solar_power(self, vis_st, target_coord, times):
+        """Among the rolls observing the most, the one with both star
+        trackers clear most often wins, then the best lit one.
+
+        The trace and radiator are not checked, so every roll has the same
+        quality and only the tie-breaks decide.
+        """
+        vis_st.roll_reactions.update(trace="ignore", radiator="ignore")
         result = vis_st.get_visibility(
             target_coord, times, optimize_roll=True, roll_step=10 * u.deg
         )
-        chosen = np.nanmean(result["solar_power_frac"])
-        for roll in np.arange(0, 360, 10):
+        table = vis_st.get_roll_table(target_coord, times, roll_step=10 * u.deg)
+        visible = table.visible()
+        duration = visible.sum(axis=1)
+        clear = (visible & table.tracker_ok[0] & table.tracker_ok[1]).sum(axis=1)
+        tied = duration == result["n_visible"]
+        assert tied.sum() > 1
+        assert clear[tied].max() > clear[tied].min()
+        best = tied & (clear == clear[tied].max())
+        chosen = result["roll_deg"][0] % 360
+        assert np.isclose(table.roll_degs[best], chosen).any()
+        chosen_power = np.nanmean(result["solar_power_frac"])
+        for roll in table.roll_degs[best]:
             held = vis_st.get_visibility(target_coord, times, roll=roll * u.deg)[
                 "visible"
             ]
-            if int(held.sum()) == result["n_visible"]:
-                assert _mean_power(vis_st, target_coord, times[held], roll) <= (
-                    chosen + 1e-12
-                )
+            power = _mean_power(vis_st, target_coord, times[held], roll)
+            assert power <= chosen_power + 1e-12
 
     def test_power_floor_is_met(self, vis_st, target_coord, times):
         """A floor some roll reaches is respected; one none reaches is ignored."""

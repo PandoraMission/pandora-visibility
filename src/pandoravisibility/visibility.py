@@ -166,30 +166,26 @@ class Visibility:
     NIRDA_ROI_X = 80  # NIRDA ROI columns (across the dispersion)
     NIRDA_ROI_Y = 256  # NIRDA ROI rows (along the dispersion)
 
-    # Roll search (see roll.py). Relative weights of the scored criteria in the
-    # composite score, the last tiebreak: power 20% above the star trackers,
-    # the trackers 20% above the trace, the trace 40% above the radiator. The
-    # trackers score above 0 only with more clear than required.
+    # Roll search (see roll.py). Relative weights of the scored criteria in a
+    # roll's quality: the trace 20% above the radiator. Power and the star
+    # trackers are pass/fail (weight 0).
     ROLL_WEIGHTS = {
-        "power": 1.2 * 1.2 * 1.4,
-        "star_tracker": 1.2 * 1.4,
-        "trace": 1.4,
+        "power": 0.0,
+        "star_tracker": 0.0,
+        "trace": 1.2,
         "radiator": 1.0,
     }
     # What failing each criterion does: "drop" makes the failing timesteps not
-    # visible; "warn" makes it a goal the roll is chosen to meet as fully as
-    # it can; "ignore" leaves it out of the choice.
+    # visible; "warn" lets them count, lowering the roll's quality; "ignore"
+    # leaves the criterion unmeasured.
     ROLL_REACTIONS = {
         "power": "drop",
         "star_tracker": "drop",
         "trace": "drop",
         "radiator": "drop",
     }
-    # Rolls within this fraction of a duration compete on what follows: the
-    # "warn" criteria's clean time, then the composite score.
-    ROLL_DURATION_TOLERANCE = 0.01
-    # Fraction of the longest visible duration a roll may give up to meet
-    # the "warn" criteria.
+    # Fraction of its visible time the best quality is worth over the worst:
+    # the rate at which the roll search trades time for the trace and radiator.
     ROLL_WARN_TOLERANCE = 0.05
 
     def __init__(self, line1: str, line2: str, **custom_limits):
@@ -228,15 +224,15 @@ class Visibility:
             criterion ("power", "star_tracker", "trace", "radiator"),
             overriding ``ROLL_WEIGHTS`` and ``ROLL_REACTIONS`` entry by
             entry. A reaction of "drop" (the default for all four) makes a
-            failing timestep not visible; "warn" leaves visibility alone
-            and makes the criterion a goal: the roll is chosen, in criterion
-            order, to pass it over as much visible time as it can, then to
-            miss it by the least; "ignore" leaves it out of the choice.
-            ``roll_warn_tolerance`` (default 0.05) is the fraction of the
-            longest visible duration a roll may give up to meet the "warn"
-            criteria; ``roll_duration_tolerance`` (default 0.01) the
-            fraction within which rolls compete on what follows (the next
-            "warn" criterion, then the score). See ``roll.select_roll``.
+            failing timestep not visible; "warn" leaves visibility alone,
+            the failure lowering the roll's quality; "ignore" leaves the
+            criterion unmeasured. Power and the star trackers are pass/fail
+            (weight 0); the trace (1.2) and the radiator (1.0) are scored
+            on how far they clear their keep-outs.
+            ``roll_warn_tolerance`` (default 0.05) is the fraction of its
+            visible time the best quality is worth over the worst, the rate
+            at which the roll search trades time for the trace and
+            radiator. See ``roll.select_roll``.
         """
         # Validate TLE lines
         if not line1 or not line2:
@@ -332,14 +328,6 @@ class Visibility:
                     f"roll_reactions[{name!r}] must be one of {REACTIONS}, "
                     f"got {reaction!r}"
                 )
-        self.roll_duration_tolerance = float(
-            custom_limits.get("roll_duration_tolerance", self.ROLL_DURATION_TOLERANCE)
-        )
-        if not 0 <= self.roll_duration_tolerance < 1:
-            raise ValueError(
-                "roll_duration_tolerance must be in [0, 1), "
-                f"got {self.roll_duration_tolerance}"
-            )
         self.roll_warn_tolerance = float(
             custom_limits.get("roll_warn_tolerance", self.ROLL_WARN_TOLERANCE)
         )
@@ -1334,7 +1322,7 @@ class Visibility:
 
         if optimize_roll:
             trace_field = (
-                self._trace_field(target_coord, time) if self.use_trace_sweep else None
+                self._trace_field(target_coord, time) if self._trace_active else None
             )
             result = best_roll(
                 self,
@@ -1449,6 +1437,12 @@ class Visibility:
             "trace_best_score": np.full(n_time, np.nan),
             "trace_best_roll_deg": np.full(n_time, np.nan),
         }
+
+    @property
+    def _trace_active(self) -> bool:
+        """The roll search judges the NIRDA trace: ``use_trace_sweep`` on and
+        its reaction not "ignore"."""
+        return self.use_trace_sweep and self.roll_reactions["trace"] != "ignore"
 
     def _trace_field(self, target_coord: SkyCoord, time: Time):
         """Neighbor star field for the trace check, cached per target and epoch.
@@ -1710,13 +1704,13 @@ class Visibility:
           each on solar power, the star trackers, the NIRDA trace (with
           ``use_trace_sweep``; a target without a Gaia star skips it with
           a warning) and the radiator (with ``radiator_sun_min``), and
-          hold one roll (``roll.select_roll``, ``get_roll_table``): among
-          those observing within ``roll_warn_tolerance`` of the most
-          timesteps, the one best meeting the "warn" criteria in order,
-          then observing the most within ``roll_duration_tolerance``,
-          then scoring best. A timestep is observed where the boresight
-          keep-outs and every criterion whose ``roll_reactions`` entry is
-          "drop" pass. When no roll observes a single timestep, criteria
+          hold one roll (``roll.select_roll``, ``get_roll_table``): the
+          one observing the most timesteps, each counted up to
+          ``roll_warn_tolerance`` more for how far the trace and the
+          radiator clear their keep-outs. A timestep is observed where
+          the boresight keep-outs and every criterion whose
+          ``roll_reactions`` entry is "drop" pass ("ignore" ones are not
+          measured). When no roll observes a single timestep, criteria
           are given up least important first until some roll would, and
           that roll is held, so the attitude is always defined;
           ``n_visible`` says whether it observes anything.
@@ -1794,12 +1788,13 @@ class Visibility:
                 visible or not. NaN where the attitude is undefined. The
                 Sun-constrained attitude always gives at least 90.
             roll_score : float or np.ndarray
-                Composite score of the held roll averaged over its visible
-                timesteps (``roll.select_roll``). NaN without
+                Quality (``roll.RollTable.quality``, -1 to 1) of the held
+                roll averaged over its visible timesteps. NaN without
                 ``optimize_roll`` or with nothing visible.
             trace_score : float or np.ndarray
-                NIRDA trace keep-out score (``trace.keepout``) of the
-                reported roll, 0 to 1. NaN where the trace check did not
+                NIRDA trace score of the reported roll: 0 to 1 when it
+                passes the keep-out (``trace.keepout``), below 0 by how far
+                it misses when it fails. NaN where the trace check did not
                 run: no ``optimize_roll``, ``use_trace_sweep`` off, or no
                 Gaia star at the target.
             trace_ok : bool or np.ndarray
@@ -2226,7 +2221,7 @@ class Visibility:
         pre = self._precompute(time)
         target_b = self._target_unit(target_coord, time)
         trace_field = (
-            self._trace_field(target_coord, time) if self.use_trace_sweep else None
+            self._trace_field(target_coord, time) if self._trace_active else None
         )
         return evaluate_rolls(
             self,

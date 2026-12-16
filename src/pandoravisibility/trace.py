@@ -121,8 +121,8 @@ KEEPOUT_COLUMNS_NEAR = 20.0
 # A neighbor's score rises from 0 at its limit to 1 this many pixels beyond
 # it: KEEPOUT_RAMP for fainter neighbors, KEEPOUT_BRIGHT_RAMP (the wings of a
 # brighter neighbor's trace) beyond the ROI edge.
-KEEPOUT_RAMP = 10.0
-KEEPOUT_BRIGHT_RAMP = 5.0
+KEEPOUT_RAMP = 20.0
+KEEPOUT_BRIGHT_RAMP = 20.0
 # Rolls per pass in keepout (~2 MB per work array with 100 neighbors)
 _KEEPOUT_CHUNK = 64
 
