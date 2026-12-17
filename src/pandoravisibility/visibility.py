@@ -1,3 +1,4 @@
+import copy
 import warnings
 
 import numpy as np
@@ -7,7 +8,7 @@ from astropy.coordinates import GCRS, TEME, EarthLocation, SkyCoord, get_body
 from astropy.time import Time
 from sgp4.api import SGP4_ERRORS, Satrec
 
-from . import star_field, trace
+from . import occultation, star_field, trace
 from .roll import REACTIONS, best_roll, evaluate_rolls
 
 __all__ = ["Visibility"]
@@ -2742,6 +2743,155 @@ class Visibility:
         cos_sx = np.clip(np.sum(x_payload * sun_vec, axis=0), -1.0, 1.0)
         angle = np.where(degenerate, np.nan, np.rad2deg(np.arccos(cos_sx)))
         return float(angle) if time.isscalar else angle
+
+    def find_occultation_area(
+        self,
+        target_radec,
+        time: Time,
+        *,
+        grid_step=5 * u.deg,
+        threshold: float = 0.9,
+        earthlimb_min=None,
+        include_sun_blocked: bool = False,
+    ):
+        """Region of sky to look for an occultation target for a primary.
+
+        The time steps at which the Earth limb is the only boresight keep-out
+        blocking the primary are its occulted ones. Every cell center of a
+        ``grid_step`` RA/Dec grid scores the fraction of those it clears the
+        boresight keep-outs (Sun, Moon, Earth limb, and Mars or Jupiter when
+        active) at. Each cell also records the fraction it would have cleared
+        but for the Sun keep-out (``sun_lost``). The region is the patch of
+        cells the Sun keep-out never blocks at those steps that score at least
+        ``threshold`` times the best of them, connected to it, and its outline
+        is returned as a polygon along the cell edges.
+
+        Star trackers, power, the NIRDA trace and the radiator depend on the
+        roll, picked per target later, so they are not judged.
+
+        Parameters
+        ----------
+        target_radec : (ra, dec) or SkyCoord
+            The primary target; a pair is read as degrees (ICRS).
+        time : Time
+            Time steps to judge, e.g. a visit or a planning window.
+        grid_step : Quantity
+            Grid cell size; 180 deg must be a whole multiple of it.
+        threshold : float
+            Fraction (0 to 1] of the best score a cell needs to join the
+            region.
+        earthlimb_min : Quantity, optional
+            A flat Earth limb keep-out for the candidate directions, in place
+            of this instance's (dynamic or day/night) one, e.g. the short-term
+            scheduler's occultation limit. The primary keeps this instance's.
+        include_sun_blocked : bool
+            Also count the steps at which the Sun keep-out blocks the primary
+            as well as the Earth limb, so a target in the Sun keep-out the
+            whole time still gets a map.
+
+        Returns
+        -------
+        occultation.OccultationArea
+            The scored grid, the region, its outline (``polygon``) and the
+            best cell.
+
+        Raises
+        ------
+        ValueError
+            If the primary is never blocked by the Earth limb alone (or, with
+            ``include_sun_blocked``, by the Earth limb and maybe the Sun).
+        """
+        _validate_angle(grid_step, "grid_step")
+        step_deg = float(grid_step.to_value(u.deg))
+        ra, dec = occultation.sky_grid(step_deg)
+        if not 0.0 < threshold <= 1.0:
+            raise ValueError("threshold must be in (0, 1]")
+        judge = self
+        if earthlimb_min is not None:
+            _validate_angle(earthlimb_min, "earthlimb_min")
+            judge = copy.copy(self)
+            judge.earthlimb_min = earthlimb_min
+            judge.earthlimb_day_min = None
+            judge.earthlimb_night_min = None
+            judge.use_dynamic_earthlimb = False
+
+        target = occultation.as_skycoord(target_radec)
+        if time.isscalar:
+            time = time.reshape(1)
+        pre = self._precompute(time)
+        primary = self._boresight_checks(
+            self._target_unit(target, time),
+            pre["body_units"],
+            pre["zenith_unit"],
+            pre["limb_angle_rad"],
+        )
+        skipped = {"earthlimb", "sun"} if include_sun_blocked else {"earthlimb"}
+        clear = [ok for name, ok in primary.items() if name not in skipped]
+        occulted = np.flatnonzero(~primary["earthlimb"] & np.logical_and.reduce(clear))
+        if occulted.size == 0:
+            raise ValueError(
+                "The target is never blocked by the Earth limb alone in this "
+                "time range (it may be in the Sun or Moon keep-out throughout), "
+                "so it has no occultation gaps to fill. include_sun_blocked=True "
+                "also counts the steps the Sun blocks it at."
+            )
+
+        # The grid is ICRS and the keep-outs GCRS; they differ by aberration,
+        # ~20 arcsec, far below the grid's resolution.
+        score, sun_lost = judge._sky_coverage(
+            occultation.unit_vectors(ra, dec),
+            {name: units[:, occulted] for name, units in pre["body_units"].items()},
+            pre["zenith_unit"][:, occulted],
+            np.asarray(pre["limb_angle_rad"])[occulted],
+        )
+        return occultation.build_area(
+            target,
+            ra,
+            dec,
+            score.reshape(ra.shape),
+            threshold,
+            step_deg,
+            int(occulted.size),
+            sun_lost=sun_lost.reshape(ra.shape),
+            include_sun_blocked=include_sun_blocked,
+        )
+
+    def _sky_coverage(self, directions, body_units, zenith_unit, limb_angle_rad):
+        """Fractions of samples each direction is visible, and lost to the Sun.
+
+        Parameters
+        ----------
+        directions : np.ndarray
+            (3, M) unit vectors.
+        body_units, zenith_unit, limb_angle_rad
+            ``_precompute`` entries for the N samples to judge.
+
+        Returns
+        -------
+        coverage, sun_lost : np.ndarray
+            (M,) fractions of the samples the direction clears every boresight
+            keep-out at, and every one but the Sun's.
+        """
+        n = zenith_unit.shape[1]
+        coverage = np.empty(directions.shape[1])
+        sun_lost = np.empty(directions.shape[1])
+        # Each direction is paired with every sample; a few million pairs at
+        # a time keeps memory around a hundred MB.
+        chunk = max(1, 2_000_000 // n)
+        for start in range(0, directions.shape[1], chunk):
+            block = directions[:, start : start + chunk]
+            k = block.shape[1]
+            checks = self._boresight_checks(
+                np.repeat(block, n, axis=1),
+                {name: np.tile(units, k) for name, units in body_units.items()},
+                np.tile(zenith_unit, k),
+                np.tile(limb_angle_rad, k),
+            )
+            sun_ok = checks.pop("sun").reshape(k, n)
+            others_ok = np.logical_and.reduce(list(checks.values())).reshape(k, n)
+            coverage[start : start + k] = (others_ok & sun_ok).mean(axis=1)
+            sun_lost[start : start + k] = (others_ok & ~sun_ok).mean(axis=1)
+        return coverage, sun_lost
 
     def get_separations(self, target_coord: SkyCoord, time: Time) -> dict:
         """Get actual separation angles from all bodies."""

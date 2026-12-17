@@ -6,6 +6,7 @@
     - `RollTable.shortfall` and `RollTable.per_sample`; a criterion's `measure` returns `(metric, passed, score, shortfall)`.
     - When nothing is visible, criteria are given up least important first to choose the fallback roll, on duration alone.
     - `trace_score` is below 0 for a roll failing the keep-out.
+- New `find_occultation_area(target_radec, time)`: scores a 5 deg RA/Dec grid on how much of the primary's Earth-occulted time each cell is visible and returns an `occultation.OccultationArea` with the best cell, the best patch of cells the Sun never blocks and its outline as an RA/Dec polygon, plus `sun_lost` (visibility only the Sun keep-out takes away); `include_sun_blocked=True` maps targets in the Sun keep-out all window. Demo sky maps in `target_visibility.ipynb`.
 - New radiator keep-out `radiator_sun_min` (body +X to Sun, default off), `get_radiator_sun_angle`, and a `"radiator"` entry in `get_all_constraints`.
 - New `get_roll_table`: per-roll, per-timestep criterion results and boresight verdicts per keep-out, for callers such as the short-term scheduler.
 - `get_roll_table(rolls=...)` judges only the rolls given, e.g. the one an observation flies.
